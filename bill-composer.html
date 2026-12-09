@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bill Composer</title>
+<style>
+:root{--bg:#f2f4f6;--sf:#fff;--ink:#16212b;--mut:#5d6b78;--ln:#d6dce2;--ac:#0b6e6e;--acx:#fff;--wr:#b4531a;--er:#a32a2a;--ok:#1d7a46}
+@media(prefers-color-scheme:dark){:root{--bg:#10171d;--sf:#18222b;--ink:#e6ecf1;--mut:#93a1ad;--ln:#2c3945;--ac:#3fb6b0;--acx:#08201f;--wr:#e0915a;--er:#ef7d7d;--ok:#5cc58b}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{background:var(--sf);border-bottom:1px solid var(--ln);padding:10px 16px;position:sticky;top:0;z-index:5}
+header b{font-size:17px;letter-spacing:.2px}nav{display:flex;gap:4px;flex-wrap:wrap;margin-top:8px}
+nav button{border:0;background:none;color:var(--mut);padding:6px 10px;border-radius:6px;cursor:pointer;font:inherit}
+nav button.on{background:var(--ac);color:var(--acx)}main{max-width:1100px;margin:0 auto;padding:16px}
+h2{margin:4px 0 12px;font-size:20px}.card{background:var(--sf);border:1px solid var(--ln);border-radius:8px;padding:14px;margin-bottom:14px}
+label{display:block;font-size:13px;color:var(--mut)}input,select{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--ln);border-radius:6px;padding:7px 9px;margin-top:3px;width:100%}
+button{font:inherit;border:1px solid var(--ln);background:var(--sf);color:var(--ink);padding:7px 12px;border-radius:6px;cursor:pointer}
+button.pri{background:var(--ac);color:var(--acx);border-color:var(--ac)}button.dng{color:var(--er)}button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,input:focus-visible{outline:2px solid var(--ac);outline-offset:1px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:end}.row>*{flex:1 1 140px}.row>button{flex:0 0 auto}
+.w{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{padding:6px 8px;border-bottom:1px solid var(--ln);text-align:left;white-space:nowrap}th{font-size:13px;color:var(--mut);font-weight:600}
+.n{text-align:right}.ok{color:var(--ok)}.wr{color:var(--wr)}.er{color:var(--er)}.mut{color:var(--mut)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.stats div{background:var(--sf);border:1px solid var(--ln);border-radius:8px;padding:12px}
+.stats b{display:block;font-size:22px}#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:9px 16px;border-radius:8px;display:none;z-index:9}
+.acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}details{margin:10px 0}summary{cursor:pointer;color:var(--mut)}
+#print{display:none}
+@media print{body>*:not(#print){display:none!important}#print{display:block;color:#000;background:#fff;padding:0}@page{size:A4;margin:16mm}
+#print table{font-size:13px}#print th,#print td{border-bottom:1px solid #999;color:#000}}
+</style>
+</head>
+<body>
+<header><b>Bill Composer</b><nav id="nav"></nav></header>
+<main id="main"></main><div id="toast"></div><div id="print"></div>
+<script>
+/*CORE*/
+const MIN_PCT=10,MAX_PCT=20,MAX_UNITS=2e6;
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function fmt(p,lakh=true){const neg=p<0;p=Math.abs(p);const r=Math.floor(p/100),f=p%100;let d=String(r);
+ if(lakh&&d.length>3){let h=d.slice(0,-3),t=d.slice(-3),a=[];while(h.length>2){a.unshift(h.slice(-2));h=h.slice(0,-2)}if(h)a.unshift(h);d=[...a,t].join(',')}
+ else if(!lakh)d=d.replace(/\B(?=(\d{3})+$)/g,',');return(neg?'-':'')+'Rs. '+d+(f?'.'+String(f).padStart(2,'0'):'')}
+function toPaisa(v){if(typeof v==='boolean'||v==null||v==='')throw Error('Amount required.');
+ const s=(typeof v==='number'?String(v):String(v).trim().replace(/,/g,''));if(s[0]==='=')throw Error('Formulas are not allowed.');
+ if(!/^\d+(\.\d{1,2})?$/.test(s))throw Error(`'${v}' is not a valid amount (max 2 decimals).`);const[a,b='']=s.split('.');return+a*100+ +b.padEnd(2,'0')}
+function priceRange(cost,step){
+ if(!Number.isInteger(cost)||cost<=0)throw Error('Cost price must be greater than zero.');
+ if(!Number.isInteger(step)||step<=0)throw Error('Price step must be greater than zero.');
+ const rawMin=Math.floor((cost*(100+MIN_PCT)+99)/100),rawMax=Math.floor(cost*(100+MAX_PCT)/100),u=Math.min(step,100),base=Math.ceil(rawMin/u)*u;
+ if(base>rawMax)throw Error(`No valid selling price exists between ${MIN_PCT}% and ${MAX_PCT}% markup for this cost and price step.`);
+ return{min:base,max:base+Math.floor((rawMax-base)/step)*step,step}}
+const allowed=(c,s)=>{const r=priceRange(c,s),a=[];for(let p=r.min;p<=r.max;p+=r.step)a.push(p);return a};
+function validatePrice(cost,step,price){const r=priceRange(cost,step);
+ if(!Number.isInteger(price))throw Error('Price must be a whole number of paisa.');
+ if(price<r.min)throw Error(`Price ${fmt(price)} is below the minimum ${fmt(r.min)}.`);
+ if(price>r.max)throw Error(`Price ${fmt(price)} is above the maximum ${fmt(r.max)}.`);
+ if((price-r.min)%r.step)throw Error(`Price ${fmt(price)} does not follow the price step ${fmt(step)}.`)}
+const markup=(c,p)=>((p-c)*100/c).toFixed(2);
+const mulberry=a=>()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
+const gcd=(a,b)=>{while(b)[a,b]=[b,a%b];return a};
+const sigOf=L=>L.map(l=>`${l.pid}:${l.price}:${l.qty}`).sort().join('|');
+function validateBill(L,cat,target){const e=[],seen=new Set();if(!L.length)return['Bill has no lines.'];
+ for(const l of L){if(seen.has(l.pid))e.push(`${l.pid}: appears on more than one line.`);seen.add(l.pid);const p=cat[l.pid];
+  if(!p){e.push(`${l.pid}: unknown product.`);continue}
+  if(p.active===false)e.push(`${l.pid}: product is inactive.`);
+  if(!Number.isInteger(l.qty)||l.qty<1)e.push(`${l.pid}: quantity must be a positive whole number.`);else if(l.qty>p.stock)e.push(`${l.pid}: quantity ${l.qty} exceeds stock ${p.stock}.`);
+  if(l.cost!==p.cost)e.push(`${l.pid}: unit cost does not match the catalog.`);
+  try{validatePrice(p.cost,p.step,l.price)}catch(x){e.push(`${l.pid}: ${x.message}`)}}
+ const s=L.reduce((a,l)=>a+l.qty*l.price,0);if(s!==target)e.push(`Subtotal ${fmt(s)} differs from target ${fmt(target)}.`);return e}
+/* Randomized exact-subtotal search: suffix reachability bitsets (BigInt) + randomized DFS. Complete unless time runs out. */
+function generate(target,cands,o={}){
+ const rnd=o.seed!=null?mulberry(o.seed):Math.random,limit=o.limitMs??10000,t0=performance.now(),ex=o.exclude||new Set(),minP=o.minP||1;
+ const res=(status,msg,lines=[])=>({status,msg,target,lines}),late=()=>performance.now()-t0>=limit;
+ const LIM=res('limit','Search time limit reached. This does NOT mean no bill exists - try again or raise the time limit.');
+ if(!Number.isInteger(target)||target<=0)return res('rejected','Target subtotal must be greater than zero.');
+ if(o.maxP&&o.maxP<minP)return res('rejected','Maximum products is below the minimum.');
+ const shuf=a=>{for(let i=a.length-1;i>0;i--){const j=Math.floor(rnd()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
+ const C=[];for(const p of cands){const mq=Math.min(p.stock,o.maxQ||Infinity);if(mq<1)continue;let pr;try{pr=allowed(p.cost,p.step)}catch{continue}C.push({p,pr,mq})}
+ if(!C.length)return res('exhausted','No products with stock and a valid price range.');
+ C.forEach(c=>c.k=c.p.cost*(0.6+0.8*rnd()));C.sort((a,b)=>b.k-a.k);const n=C.length;let g=0; /* high-cost products first, with some randomness */
+ const O=C.map(({pr,mq})=>{const a=[];for(const price of pr)for(let q=1;q<=mq;q++){const t=price*q;if(t>target)break;a.push({t,price,q});g=gcd(g,t)}return a});
+ if(!g)return res('exhausted','Every possible line already exceeds the target.');
+ if(target%g)return res('exhausted','No combination of available products can make exactly this subtotal.');
+ const T=target/g;if(T>MAX_UNITS)return res('rejected','Target is too large to search exactly. Try a smaller target.');
+ for(const a of O)for(const x of a)x.u=x.t/g;
+ const mask=(1n<<BigInt(T+1))-1n,S=new Array(n+1);S[n]=1n;
+ for(let i=n-1;i>=0;i--){if(late())return LIM;const nx=S[i+1];let acc=nx;for(const u of new Set(O[i].map(x=>x.u)))acc|=nx<<BigInt(u);S[i]=acc&mask}
+ if(!((S[0]>>BigInt(T))&1n))return res('exhausted','No combination of available products, prices and stock can make exactly this subtotal.');
+ const maxP=o.maxP||n,mk=(i,rem,cnt)=>{if(cnt>=maxP)return[];const nx=S[i+1],a=O[i].filter(x=>x.u<=rem&&((nx>>BigInt(rem-x.u))&1n));shuf(a);if((nx>>BigInt(rem))&1n)a.push(null);return a}; // try including a product before skipping it
+ const sel=new Array(n).fill(null),F=[[0,T,0,mk(0,T,0),0]];let nodes=0,found=null;
+ while(F.length){if((++nodes&1023)===0&&late())return LIM;const f=F[F.length-1],[i,rem,cnt,arr]=f;
+  if(f[4]>=arr.length){F.pop();continue}const opt=arr[f[4]++];sel[i]=opt;const nc=cnt+(opt?1:0),nr=rem-(opt?opt.u:0);
+  if(nr===0){if(nc<minP)continue;const L=[];for(let j=0;j<=i;j++)if(sel[j])L.push({pid:C[j].p.pid,name:C[j].p.name,qty:sel[j].q,cost:C[j].p.cost,price:sel[j].price});
+   if(ex.has(sigOf(L)))continue;found=L;break}
+  if(i+1>=n||nc+(n-i-1)<minP)continue;F.push([i+1,nr,nc,mk(i+1,nr,nc),0])}
+ if(!found)return res('exhausted',ex.size?'No other valid bill exists for this target with the current settings.':'No valid bill exists for this target with the current products, stock and settings.');
+ found.sort((a,b)=>a.pid<b.pid?-1:1);const cat={};C.forEach(({p})=>cat[p.pid]=p);
+ const er=validateBill(found,cat,target);return er.length?res('error','Internal validation failed: '+er.join('; ')):res('found','Valid bill found.',found)}
+/* ---- minimal .xlsx writer/reader (no libraries; formulas are never evaluated) ---- */
+const crcT=(()=>{const t=[];for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
+const crc32=b=>{let c=-1;for(let i=0;i<b.length;i++)c=crcT[(c^b[i])&255]^(c>>>8);return(~c)>>>0};
+const le=(n,b)=>{const a=[];for(let i=0;i<b;i++)a.push((n>>>(8*i))&255);return a};
+const enc=s=>new TextEncoder().encode(s),dec=b=>new TextDecoder().decode(b);
+function zipStore(files){const out=[],cd=[];let off=0;
+ for(const f of files){const nm=enc(f.name),crc=crc32(f.data),h=[...le(0x04034b50,4),...le(20,2),...le(0,2),...le(0,2),...le(0,2),...le(33,2),...le(crc,4),...le(f.data.length,4),...le(f.data.length,4),...le(nm.length,2),...le(0,2)];
+  out.push(Uint8Array.from(h),nm,f.data);cd.push(Uint8Array.from([...le(0x02014b50,4),...le(20,2),...le(20,2),...le(0,2),...le(0,2),...le(0,2),...le(33,2),...le(crc,4),...le(f.data.length,4),...le(f.data.length,4),...le(nm.length,2),...le(0,2),...le(0,2),...le(0,2),...le(0,2),...le(0,4),...le(off,4)]),nm);off+=h.length+nm.length+f.data.length}
+ const cs=cd.reduce((a,x)=>a+x.length,0),cnt=files.length;
+ out.push(...cd,Uint8Array.from([...le(0x06054b50,4),...le(0,2),...le(0,2),...le(cnt,2),...le(cnt,2),...le(cs,4),...le(off,4),...le(0,2)]));
+ const r=new Uint8Array(off+cs+22);let p=0;for(const x of out){r.set(x,p);p+=x.length}return r}
+const xe=s=>String(s).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const colName=i=>{let s='';for(i++;i>0;i=Math.floor((i-1)/26))s=String.fromCharCode(65+(i-1)%26)+s;return s};
+function buildXlsx(sheet,rows){const sd=rows.map((r,ri)=>`<row r="${ri+1}">`+r.map((v,ci)=>{if(v==null||v==='')return'';const ref=colName(ci)+(ri+1);
+  return typeof v==='number'&&isFinite(v)?`<c r="${ref}"><v>${v}</v></c>`:`<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xe(v)}</t></is></c>`}).join('')+'</row>').join('');
+ const F=(name,x)=>({name,data:enc(x)}),H='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+ return zipStore([F('[Content_Types].xml',H+'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'),
+  F('_rels/.rels',H+'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'),
+  F('xl/workbook.xml',H+`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${xe(sheet)}" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+  F('xl/_rels/workbook.xml.rels',H+'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'),
+  F('xl/worksheets/sheet1.xml',H+`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${sd}</sheetData></worksheet>`)])}
+async function inflate(u8){const ds=new DecompressionStream('deflate-raw'),w=ds.writable.getWriter();w.write(u8);w.close();return new Uint8Array(await new Response(ds.readable).arrayBuffer())}
+async function unzip(buf){const u=new Uint8Array(buf),dv=new DataView(u.buffer,u.byteOffset,u.byteLength);let e=u.length-22;
+ while(e>=0&&dv.getUint32(e,true)!==0x06054b50)e--;if(e<0)throw Error('not a zip');
+ const cnt=dv.getUint16(e+10,true);let p=dv.getUint32(e+16,true);const files={};
+ for(let i=0;i<cnt;i++){if(dv.getUint32(p,true)!==0x02014b50)throw Error('bad zip');const m=dv.getUint16(p+10,true),cs=dv.getUint32(p+20,true),us=dv.getUint32(p+24,true),nl=dv.getUint16(p+28,true),xl=dv.getUint16(p+30,true),cl=dv.getUint16(p+32,true),lo=dv.getUint32(p+42,true),name=dec(u.subarray(p+46,p+46+nl));
+  if(us>5e7)throw Error('file too large');const ds=lo+30+dv.getUint16(lo+26,true)+dv.getUint16(lo+28,true),raw=u.subarray(ds,ds+cs);
+  files[name]=m===0?raw:m===8?await inflate(raw):(()=>{throw Error('unsupported compression')})();p+=46+nl+xl+cl}return files}
+const unx=s=>s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&#(\d+);/g,(_,d)=>String.fromCharCode(+d)).replace(/&amp;/g,'&');
+const colIdx=s=>[...s].reduce((a,c)=>a*26+c.charCodeAt(0)-64,0)-1;
+async function readXlsx(buf){let f;try{f=await unzip(buf)}catch{throw Error('The file could not be read. Make sure it is a valid .xlsx workbook.')}
+ if(!f['xl/workbook.xml'])throw Error('The file is not an Excel workbook.');
+ const T=n=>f[n]?dec(f[n]):'',shared=[...T('xl/sharedStrings.xml').matchAll(/<si>([\s\S]*?)<\/si>/g)].map(m=>unx([...m[1].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(x=>x[1]).join('')));
+ const rels={};for(const m of T('xl/_rels/workbook.xml.rels').matchAll(/<Relationship\b[^>]*>/g)){const id=/Id="([^"]+)"/.exec(m[0]),tg=/Target="([^"]+)"/.exec(m[0]);if(id&&tg)rels[id[1]]=tg[1]}
+ const sheets={};
+ for(const m of T('xl/workbook.xml').matchAll(/<sheet\b[^>]*>/g)){const nm=/name="([^"]*)"/.exec(m[0]),rid=/r:id="([^"]+)"/.exec(m[0]);if(!nm||!rid||!rels[rid[1]])continue;
+  let t=rels[rid[1]];t=t[0]==='/'?t.slice(1):'xl/'+t;const rows=[];
+  for(const c of T(t).matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)){const at=c[1],inner=c[2]||'',ref=/r="([A-Z]+)(\d+)"/.exec(at);if(!ref)continue;
+   const ty=(/t="([^"]*)"/.exec(at)||[])[1],v=/<v>([\s\S]*?)<\/v>/.exec(inner),fm=/<f\b[^>]*?(?:\/>|>([\s\S]*?)<\/f>)/.exec(inner);let val=null;
+   if(fm)val='='+unx(fm[1]||'');else if(ty==='inlineStr')val=unx([...inner.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(x=>x[1]).join(''));
+   else if(v){const s=unx(v[1]);val=ty==='s'?shared[+s]:ty==='str'?s:ty==='b'?s==='1':ty==='e'?null:Number(s)}
+   const r=+ref[2]-1,ci=colIdx(ref[1]);(rows[r]=rows[r]||[])[ci]=val}
+  for(let i=0;i<rows.length;i++)rows[i]=Array.from(rows[i]||[],x=>x===undefined?null:x);sheets[unx(nm[1])]=rows}
+ return sheets}
+/* ---- import validation ---- */
+const REQ=['product_id','name','cost_price','stock','price_step','active'];
+function parseImport(rows,existing){
+ const col={};(rows[0]||[]).forEach((h,i)=>{h=typeof h==='string'?h.trim().toLowerCase():'';if(REQ.includes(h)&&!(h in col))col[h]=i});
+ const miss=REQ.filter(h=>!(h in col));if(miss.length)throw Error('Missing required column(s): '+miss.join(', ')+'.');
+ if(rows.length>50001)throw Error('Too many rows (maximum 50,000).');
+ const txt=(v,max)=>{if(v==null||(typeof v==='string'&&!v.trim()))throw Error('Required.');const s=String(v).trim();if(s[0]==='=')throw Error('Formulas are not allowed.');if(s.length>max)throw Error(`Too long (maximum ${max}).`);return s};
+ const money=v=>{const p=toPaisa(v);if(p<=0)throw Error('Must be greater than zero.');return p};
+ const stock=v=>{const n=typeof v==='string'&&v.trim()!==''&&v.trim()[0]!=='='?Number(v.replace(/,/g,'')):v;
+  if(typeof v==='string'&&v.trim()[0]==='=')throw Error('Formulas are not allowed.');if(typeof n!=='number'||!Number.isInteger(n))throw Error('Must be a whole number.');
+  if(n<0)throw Error('Cannot be negative.');if(n>1e7)throw Error('Too large (maximum 10,000,000).');return n};
+ const act=v=>{if(typeof v==='boolean')return v;if(v===1||v===0)return v===1;const s=String(v??'').trim().toLowerCase();
+  if(['yes','y','true','1','active'].includes(s))return true;if(['no','n','false','0','inactive'].includes(s))return false;throw Error('Must be yes or no.')};
+ const P={product_id:v=>txt(v,50),name:v=>txt(v,200),cost_price:money,stock,price_step:money,active:act},K={product_id:'id',name:'name',cost_price:'cost',stock:'stock',price_step:'step',active:'active'};
+ const out={new:[],updated:[],unchanged:[],errors:[],total:0},ok=[];
+ for(let r=1;r<rows.length;r++){const row=rows[r]||[];if(REQ.every(h=>{const v=row[col[h]];return v==null||(typeof v==='string'&&!v.trim())}))continue;out.total++;
+  const rec={};let bad=false;for(const h of REQ){try{rec[K[h]]=P[h](row[col[h]])}catch(e){bad=true;out.errors.push({row:r+1,field:h,msg:e.message})}}
+  if(!bad){try{priceRange(rec.cost,rec.step)}catch(e){bad=true;out.errors.push({row:r+1,field:'price_step',msg:e.message})}}
+  if(!bad)ok.push({row:r+1,rec})}
+ const by={};ok.forEach(x=>(by[x.rec.id]=by[x.rec.id]||[]).push(x.row));
+ for(const[id,rs]of Object.entries(by))if(rs.length>1)for(const r of rs)out.errors.push({row:r,field:'product_id',msg:`Duplicate product_id '${id}' (also on row ${rs.filter(x=>x!==r).join(', ')}).`});
+ for(const x of ok){if(by[x.rec.id].length>1)continue;const o=existing[x.rec.id];
+  if(!o)out.new.push(x);else if(['name','cost','stock','step','active'].every(k=>o[k]===x.rec[k]))out.unchanged.push(x);else out.updated.push(x)}
+ out.errors.sort((a,b)=>a.row-b.row);return out}
+/*ENDCORE*/
+
+/* ===================== application ===================== */
+const $=s=>document.querySelector(s);
+const fresh=()=>({products:{},invoices:[],movements:[],audit:[],settings:{name:'My Shop',phone:'',addr:'',low:5},seq:0});
+let db=(()=>{try{const s=localStorage.getItem('bc_db');if(s)return JSON.parse(s)}catch{}return fresh()})();
+function save(){try{localStorage.setItem('bc_db',JSON.stringify(db));return true}catch{toast('Could not save data. Storage is full or blocked - download a backup now.',1);return false}}
+let tm;function toast(m,e){const t=$('#toast');t.textContent=m;t.style.background=e?'var(--er)':'var(--ink)';t.style.display='block';clearTimeout(tm);tm=setTimeout(()=>t.style.display='none',e?6000:2800)}
+function download(name,data,type){const a=document.createElement('a'),u=URL.createObjectURL(new Blob([data],{type}));a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),1e3)}
+const XL='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const csv=rows=>'\ufeff'+rows.map(r=>r.map(v=>{v=v==null?'':String(v);return/[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v}).join(',')).join('\n');
+const now=()=>new Date().toISOString(),mv=(pid,qty,type,ref)=>db.movements.push({ts:now(),pid,qty,type,ref}),aud=(type,pid,detail)=>db.audit.push({ts:now(),type,pid,detail});
+const num=p=>p%100===0?p/100:p/100;
+const prodList=()=>Object.values(db.products).sort((a,b)=>a.id<b.id?-1:1);
+const cands=()=>prodList().filter(p=>p.active&&p.stock>0).map(p=>({pid:p.id,name:p.name,cost:p.cost,step:p.step,stock:p.stock}));
+const catalog=()=>{const c={};for(const p of prodList())c[p.id]={cost:p.cost,step:p.step,stock:p.stock,active:p.active};return c};
+const tax=s=>{const t=Math.round(s/113)*100,v=s-t;return{t,v,g:s}};
+const sub=inv=>inv.items.reduce((a,i)=>a+i.qty*i.price,0),cst=inv=>inv.items.reduce((a,i)=>a+i.qty*i.cost,0);
+const day=iso=>iso.slice(0,10);
+let tab='dash',gen={tg:'',minP:'',maxP:'',maxQ:'',lim:10,res:null,shown:new Set(),savedId:null},imp=null,rep={type:'sales',from:'',to:''};
+const TABS=[['dash','Dashboard'],['gen','Generate Bill'],['prod','Products'],['xl','Import / Export'],['draft','Drafts'],['sales','Sales History'],['rep','Reports'],['set','Settings & Backup']];
+const tbl=(h,rows,nr=[])=>`<div class=w><table><tr>${h.map((x,i)=>`<th class="${nr.includes(i)?'n':''}">${esc(x)}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map((x,i)=>`<td class="${nr.includes(i)?'n':''}">${x}</td>`).join('')}</tr>`).join('')||`<tr><td colspan=${h.length} class=mut>Nothing here yet.</td></tr>`}</table></div>`;
+
+function vDash(){const P=prodList(),today=day(now()),fin=db.invoices.filter(i=>i.status==='final'),low=P.filter(p=>p.active&&p.stock<=db.settings.low).length;
+ const ts=fin.filter(i=>day(i.date)===today).reduce((a,i)=>a+sub(i),0);
+ return`<h2>Dashboard</h2><div class=stats><div>Active products<b>${P.filter(p=>p.active).length}</b></div><div>Units in stock<b>${P.reduce((a,p)=>a+p.stock,0)}</b></div><div>Low-stock products<b class="${low?'wr':''}">${low}</b></div><div>Drafts<b>${db.invoices.filter(i=>i.status==='draft').length}</b></div><div>Sales today<b>${fmt(ts)}</b></div></div>
+ ${P.length?'':'<div class=card style="margin-top:14px"><b>Start here.</b> Open Import / Export, download the sample catalog (or the blank template), then import it to load products.</div>'}`}
+
+function billTable(L,internal){const t=L.reduce((a,l)=>a+l.qty*l.price,0),c=L.reduce((a,l)=>a+l.qty*l.cost,0);
+ return tbl(['Product ID','Product','Qty','Unit cost','Unit price','Amount'],L.map(l=>[esc(l.pid),esc(l.name),l.qty,fmt(l.cost),fmt(l.price),fmt(l.qty*l.price)]),[2,3,4,5])+
+ `<div class=w><table style="max-width:340px;margin-left:auto"><tr><td>Taxable Amount</td><td class=n>${fmt(tax(t).t)}</td></tr><tr><td>VAT (13%)</td><td class=n>${fmt(tax(t).v)}</td></tr><tr><th>Grand Total</th><th class=n style="color:var(--ink)">${fmt(t)}</th></tr></table></div><p class=mut>Total cost ${fmt(c)} &nbsp; Gross profit ${fmt(t-c)}</p>`}
+function vGen(){const r=gen.res;let h=`<h2>Generate Bill</h2><div class=card><div class=row><label>Target subtotal (NPR, before tax and discount)<input id=tg inputmode=decimal value="${esc(gen.tg)}" placeholder="5500"></label><button class=pri data-a=gen>Generate Bill</button><button data-a=more ${r&&r.status==='found'?'':'disabled'}>Generate Another</button></div>
+ <details><summary>Advanced settings</summary><div class=row><label>Min products<input id=mnp value="${esc(gen.minP)}"></label><label>Max products<input id=mxp value="${esc(gen.maxP)}"></label><label>Max qty per product<input id=mxq value="${esc(gen.maxQ)}"></label><label>Time limit (seconds)<input id=lim value="${esc(gen.lim)}"></label></div></details></div>`;
+ if(r){const cls=r.status==='found'?'ok':r.status==='limit'?'wr':'er';h+=`<div class=card><p class="${cls}"><b>${esc(r.msg)}</b></p>`;
+  if(r.status==='found'){const d=r.target-r.lines.reduce((a,l)=>a+l.qty*l.price,0);h+=billTable(r.lines)+`<p class=ok>Validation passed. Target ${fmt(r.target)}, difference ${fmt(d)}.</p><div class=acts><button data-a=sd ${gen.savedId?'disabled':''}>${gen.savedId?'Saved as draft':'Save as draft'}</button><button class=pri data-a=fz>Finalize and print invoice</button></div>`}
+  h+='</div>'}return h}
+
+function vProd(){const q=(rep.q||'').toLowerCase(),L=prodList().filter(p=>!q||(p.id+p.name).toLowerCase().includes(q));
+ return`<h2>Products</h2><div class=card><label>Search<input id=q value="${esc(rep.q||'')}"></label></div>`+tbl(['ID','Name','Cost','Step','Min price','Max price','Stock','Active',''],L.map(p=>{const r=priceRange(p.cost,p.step);return[esc(p.id),esc(p.name),fmt(p.cost),fmt(p.step),fmt(r.min),fmt(r.max),`<span class="${p.stock<=db.settings.low?'wr':''}">${p.stock}</span>`,p.active?'yes':'no',`<button data-a=adj data-id="${esc(p.id)}">Adjust stock</button>`]}),[2,3,4,5,6])+'<p class=mut>Change names, costs and steps in Excel, then import. Stock adjustments are logged.</p>'}
+
+function vXl(){let h=`<h2>Import / Export Excel</h2><div class=card><div class=acts><button data-a=tpl>Download blank template</button><button data-a=smp>Download sample catalog</button><button data-a=exp>Export current catalog</button></div></div>
+ <div class=card><label>Import a products workbook (.xlsx, sheet named Products)<input id=imp type=file accept=".xlsx"></label>`;
+ if(imp){const p=imp.prev,s=new Set(p.errors.map(e=>e.row)).size;h+=`<p><b>${esc(imp.name)}</b>: ${p.total} rows - <span class=ok>${p.new.length} new</span>, ${p.updated.length} updated, ${p.unchanged.length} unchanged, <span class="${s?'er':''}">${s} invalid</span></p>`;
+  if(p.errors.length)h+=tbl(['Row','Field','Problem'],p.errors.slice(0,200).map(e=>[e.row,esc(e.field),esc(e.msg)]));
+  h+=`<p class=mut>Invalid rows are skipped. Products missing from the workbook are never deleted.</p><div class=acts><button class=pri data-a=apply ${p.new.length+p.updated.length?'':'disabled'}>Apply ${p.new.length+p.updated.length} change(s)</button><button data-a=cancel>Cancel import</button></div>`}
+ return h+'</div>'}
+
+function invTable(list,kind){return tbl(['Invoice','Date','Items','Subtotal','Status',''],list.map(i=>[esc(i.no||'(draft)'),esc(i.date.slice(0,16).replace('T',' ')),esc(i.items.map(x=>`${x.name} x${x.qty}`).join(', ').slice(0,70)),fmt(sub(i)),esc(i.status),
+ kind==='draft'?`<button class=pri data-a=fin data-id="${i.id}">Finalize</button> <button class=dng data-a=disc data-id="${i.id}">Discard</button>`:`<button data-a=prt data-id="${i.id}">Print</button> ${i.status==='final'?`<button class=dng data-a=cxl data-id="${i.id}">Cancel sale</button>`:''}`]),[3])}
+const vDraft=()=>`<h2>Draft Invoices</h2><div class=card>${invTable(db.invoices.filter(i=>i.status==='draft').reverse(),'draft')}<p class=mut>Drafts do not change stock. They are re-checked against current stock and prices when finalized.</p></div>`;
+const vSales=()=>`<h2>Sales History</h2><div class=card>${invTable(db.invoices.filter(i=>i.status!=='draft').reverse(),'sale')}</div>`;
+
+function repData(){const{type,from,to}=rep,inR=i=>(!from||day(i.date)>=from)&&(!to||day(i.date)<=to),fin=db.invoices.filter(i=>i.status==='final'&&inR(i)),P=prodList();
+ if(type==='sales'||type==='daily'||type==='monthly'){if(type==='sales')return{h:['Invoice','Date','Subtotal','Cost','Gross profit'],r:fin.map(i=>[i.no,day(i.date),sub(i)/100,cst(i)/100,(sub(i)-cst(i))/100])};
+  const g={},k=type==='daily'?10:7;fin.forEach(i=>{const d=i.date.slice(0,k);g[d]=g[d]||[0,0,0];g[d][0]++;g[d][1]+=sub(i);g[d][2]+=cst(i)});
+  return{h:[type==='daily'?'Day':'Month','Invoices','Sales','Gross profit'],r:Object.entries(g).sort().map(([d,v])=>[d,v[0],v[1]/100,(v[1]-v[2])/100])}}
+ if(type==='prodsales'){const g={};fin.forEach(i=>i.items.forEach(x=>{const a=g[x.pid]=g[x.pid]||[x.name,0,0,0];a[1]+=x.qty;a[2]+=x.qty*x.price;a[3]+=x.qty*(x.price-x.cost)}));
+  return{h:['Product ID','Product','Qty sold','Sales','Gross profit'],r:Object.entries(g).map(([id,a])=>[id,a[0],a[1],a[2]/100,a[3]/100])}}
+ if(type==='stock')return{h:['Product ID','Name','Stock','Active'],r:P.map(p=>[p.id,p.name,p.stock,p.active?'yes':'no'])};
+ if(type==='low')return{h:['Product ID','Name','Stock'],r:P.filter(p=>p.active&&p.stock<=db.settings.low).map(p=>[p.id,p.name,p.stock])};
+ if(type==='cxl')return{h:['Invoice','Date','Subtotal','Cancelled on'],r:db.invoices.filter(i=>i.status==='cancelled'&&inR(i)).map(i=>[i.no,day(i.date),sub(i)/100,(i.cancelledAt||'').slice(0,10)])};
+ return{h:['Time','Product ID','Change','Type','Reference'],r:db.movements.filter(m=>(!from||day(m.ts)>=from)&&(!to||day(m.ts)<=to)).map(m=>[m.ts.slice(0,19).replace('T',' '),m.pid,m.qty,m.type,m.ref])}}
+function vRep(){const d=repData(),T=[['sales','Sales by invoice'],['daily','Daily sales'],['monthly','Monthly sales'],['prodsales','Product-wise sales and profit'],['stock','Current stock'],['low','Low stock'],['cxl','Cancelled sales'],['mov','Inventory movements']];
+ return`<h2>Reports</h2><div class=card><div class=row><label>Report<select id=rt>${T.map(t=>`<option value=${t[0]} ${t[0]===rep.type?'selected':''}>${t[1]}</option>`).join('')}</select></label><label>From<input id=rf type=date value="${rep.from}"></label><label>To<input id=rto type=date value="${rep.to}"></label>
+ <button data-a=rx>Export Excel</button><button data-a=rc>Export CSV</button></div></div><div class=card>${tbl(d.h,d.r.map(r=>r.map(esc)),d.h.map((_,i)=>i).filter(i=>d.r.length&&typeof d.r[0][i]==='number'))}</div>`}
+const vSet=()=>{const s=db.settings;return`<h2>Settings & Backup</h2><div class=card><div class=row><label>Business name<input id=sn value="${esc(s.name)}"></label><label>Phone<input id=sp value="${esc(s.phone)}"></label><label>Address<input id=sa value="${esc(s.addr)}"></label><label>Low-stock level<input id=sl value="${s.low}"></label><button class=pri data-a=sset>Save settings</button></div></div>
+ <div class=card><div class=acts><button data-a=bak>Download backup</button></div><label style="margin-top:12px">Restore from a backup file (replaces all current data)<input id=rst type=file accept=".json"></label><p class=mut>Data lives in this browser on this computer. Download a backup regularly. Markup limits (${MIN_PCT}%-${MAX_PCT}%) are fixed.</p></div>`};
+const V={dash:vDash,gen:vGen,prod:vProd,xl:vXl,draft:vDraft,sales:vSales,rep:vRep,set:vSet};
+function render(){$('#nav').innerHTML=TABS.map(t=>`<button data-a=tab data-t=${t[0]} class="${t[0]===tab?'on':''}">${t[1]}</button>`).join('');
+ const keep=document.activeElement&&document.activeElement.id;$('#main').innerHTML=V[tab]();if(keep&&$('#'+keep)&&/^(q)$/.test(keep)){const e=$('#'+keep);e.focus();e.setSelectionRange(e.value.length,e.value.length)}}
+
+function newInv(items,target,status){return{id:'i'+Date.now().toString(36)+Math.random().toString(36).slice(2,6),no:null,status,date:now(),target,items:items.map(l=>({pid:l.pid,name:l.name,qty:l.qty,cost:l.cost,price:l.price}))}}
+function finalize(inv){ // revalidates stock and prices; deducts exactly once
+ if(!inv||inv.status!=='draft'){toast('This invoice is not a draft and cannot be finalized again.',1);return false}
+ const er=validateBill(inv.items.map(i=>({...i})),catalog(),sub(inv));if(er.length){toast('Cannot finalize: '+er[0]+(er.length>1?` (+${er.length-1} more)`:''),1);return false}
+ db.seq++;inv.no='INV-'+String(db.seq).padStart(6,'0');inv.status='final';inv.finalizedAt=now();
+ for(const i of inv.items){db.products[i.pid].stock-=i.qty;mv(i.pid,-i.qty,'sale',inv.no)}aud('invoice_final',null,inv.no);return save()}
+function printInv(inv){const s=db.settings;$('#print').innerHTML=`<h1 style="margin:0">${esc(s.name)}</h1><div>${esc(s.addr)} ${esc(s.phone)}</div><h2>Invoice ${esc(inv.no||'')}</h2><div>Date: ${esc(inv.date.slice(0,10))}</div><br>
+ <table><tr><th>Product</th><th class=n>Qty</th><th class=n>Unit price</th><th class=n>Total</th></tr>${inv.items.map(i=>`<tr><td>${esc(i.name)}</td><td class=n>${i.qty}</td><td class=n>${fmt(i.price)}</td><td class=n>${fmt(i.qty*i.price)}</td></tr>`).join('')}
+ <tr><td colspan=3 class=n>Taxable Amount</td><td class=n>${fmt(tax(sub(inv)).t)}</td></tr><tr><td colspan=3 class=n>VAT (13%)</td><td class=n>${fmt(tax(sub(inv)).v)}</td></tr><tr><th colspan=3 class=n>Grand Total</th><th class=n>${fmt(sub(inv))}</th></tr></table>${inv.status==='cancelled'?'<h2>CANCELLED</h2>':''}`;setTimeout(()=>window.print(),50)}
+const getInv=id=>db.invoices.find(i=>i.id===id);
+function runGen(more){const g=gen,v=id=>$(id).value.trim();let t;try{t=toPaisa(v('#tg'))}catch(e){return toast(e.message,1)}
+ const iv=x=>x===''?null:Number(x);Object.assign(g,{tg:v('#tg'),minP:v('#mnp'),maxP:v('#mxp'),maxQ:v('#mxq'),lim:v('#lim')||'10'});
+ for(const k of['minP','maxP','maxQ']){const n=iv(g[k]);if(n!==null&&(!Number.isInteger(n)||n<1))return toast('Advanced settings must be whole numbers of 1 or more.',1)}
+ const lim=Number(g.lim);if(!(lim>0))return toast('Time limit must be greater than zero.',1);
+ if(!more||!g.res||g.res.target!==t)g.shown=new Set();
+ const btn=document.querySelector('[data-a=gen]');if(btn)btn.textContent='Searching...';
+ setTimeout(()=>{const r=generate(t,cands(),{minP:iv(g.minP)||1,maxP:iv(g.maxP),maxQ:iv(g.maxQ),limitMs:lim*1000,exclude:g.shown});g.res=r;g.savedId=null;if(r.status==='found')g.shown.add(sigOf(r.lines));render()},20)}
+const actions={
+ tab:d=>{tab=d.t;render()},gen:()=>runGen(false),more:()=>runGen(true),
+ sd:()=>{const r=gen.res;if(!r||gen.savedId)return;const er=validateBill(r.lines,catalog(),r.target);if(er.length)return toast(er[0],1);const inv=newInv(r.lines,r.target,'draft');db.invoices.push(inv);if(save()){gen.savedId=inv.id;toast('Saved as draft. Stock is unchanged.');render()}},
+ fz:()=>{const r=gen.res;if(!r)return;let inv=gen.savedId&&getInv(gen.savedId);if(!inv){const er=validateBill(r.lines,catalog(),r.target);if(er.length)return toast(er[0],1);inv=newInv(r.lines,r.target,'draft');db.invoices.push(inv);gen.savedId=inv.id}
+  if(finalize(inv)){gen.res=null;gen.savedId=null;render();toast('Sale finalized: '+inv.no);printInv(inv)}else render()},
+ fin:d=>{const inv=getInv(d.id);if(finalize(inv)){render();toast('Sale finalized: '+inv.no);printInv(inv)}},
+ disc:d=>{if(confirm('Discard this draft?')){db.invoices=db.invoices.filter(i=>i.id!==d.id||i.status!=='draft');save();render()}},
+ prt:d=>printInv(getInv(d.id)),
+ cxl:d=>{const inv=getInv(d.id);if(!inv||inv.status!=='final'||!confirm(`Cancel sale ${inv.no}? Stock will be returned and the invoice kept as cancelled.`))return;
+  inv.status='cancelled';inv.cancelledAt=now();for(const i of inv.items){if(db.products[i.pid])db.products[i.pid].stock+=i.qty;mv(i.pid,i.qty,'return',inv.no)}aud('invoice_cancel',null,inv.no);if(save()){render();toast('Sale cancelled and stock returned.')}},
+ adj:d=>{const p=db.products[d.id],v=prompt(`New stock quantity for ${p.name} (currently ${p.stock}):`);if(v===null)return;const n=Number(v);
+  if(v.trim()===''||!Number.isInteger(n)||n<0)return toast('Enter a whole number, 0 or more.',1);if(n!==p.stock){mv(p.id,n-p.stock,'correction','manual');aud('stock_adjust',p.id,`${p.stock} -> ${n}`);p.stock=n;save()}render()},
+ tpl:()=>download('products_template.xlsx',buildXlsx('Products',[[...REQ,'min_sell_price','max_sell_price'],['P0001','Example T-Shirt',400,20,5,'yes',440,480]]),XL),
+ smp:()=>{const N=[['T-Shirt',400,5],['Ladies Bag',900,5],['Scarf',190,1],['Jeans',850,5],['Socks (pair)',60,1],['Cap',150,1],['Belt',320,5],['Wallet',450,5],['Hoodie',1100,10],['Kurta',750,5],['Shawl',1300,10],['Gloves',180,1],['Backpack',1400,10],['Sandals',600,5],['Umbrella',350,5],['Water Bottle',220,1],['Notebook',70,1],['Towel',260,1],['Bedsheet',950,5],['Mug',130,1]];
+  download('sample_products.xlsx',exportRows(N.map((n,i)=>({id:'P'+String(i+1).padStart(4,'0'),name:n[0],cost:n[1]*100,step:n[2]*100,stock:5+(i*7)%45,active:true}))),XL)},
+ exp:()=>download('products_export.xlsx',exportRows(prodList()),XL),
+ apply:()=>{if(!imp)return;for(const{rec}of[...imp.prev.new,...imp.prev.updated]){const o=db.products[rec.id];const d=rec.stock-(o?o.stock:0);db.products[rec.id]={...rec};
+   if(d)mv(rec.id,d,o?'correction':'opening','import');aud(o?'product_update':'product_add',rec.id,o?`updated from import`:'added from import')}
+  const n=imp.prev.new.length+imp.prev.updated.length;if(save()){imp=null;toast(`Import applied: ${n} product(s).`);render()}},
+ cancel:()=>{imp=null;render()},
+ rx:()=>{const d=repData();download('report_'+rep.type+'.xlsx',buildXlsx('Report',[d.h,...d.r]),XL)},rc:()=>{const d=repData();download('report_'+rep.type+'.csv',csv([d.h,...d.r]),'text/csv')},
+ sset:()=>{const s=db.settings,l=Number($('#sl').value);if(!Number.isInteger(l)||l<0)return toast('Low-stock level must be a whole number.',1);Object.assign(s,{name:$('#sn').value.trim()||'My Shop',phone:$('#sp').value.trim(),addr:$('#sa').value.trim(),low:l});if(save())toast('Settings saved.')},
+ bak:()=>download(`bill-composer-backup-${day(now())}.json`,JSON.stringify(db),'application/json')};
+function exportRows(P){return buildXlsx('Products',[[...REQ,'min_sell_price','max_sell_price'],...P.map(p=>{let a=null,b=null;try{const r=priceRange(p.cost,p.step);a=r.min/100;b=r.max/100}catch{}return[p.id,p.name,p.cost/100,p.stock,p.step/100,p.active?'yes':'no',a,b]})])}
+document.addEventListener('click',e=>{const a=e.target.closest('[data-a]');if(a&&actions[a.dataset.a]&&!a.disabled)actions[a.dataset.a](a.dataset)});
+document.addEventListener('input',e=>{if(e.target.id==='q'){rep.q=e.target.value;render()}});
+document.addEventListener('change',async e=>{const t=e.target,f=t.files&&t.files[0];
+ if(t.id==='rt'){rep.type=t.value;render()}else if(t.id==='rf'||t.id==='rto'){rep[t.id==='rf'?'from':'to']=t.value;render()}
+ else if(t.id==='imp'&&f){try{if(!/\.xlsx$/i.test(f.name))throw Error('Please choose an .xlsx workbook.');const sh=await readXlsx(await f.arrayBuffer());
+   if(!sh.Products)throw Error("The workbook has no worksheet named 'Products'.");imp={name:f.name,prev:parseImport(sh.Products,db.products)}}catch(x){imp=null;toast(x.message,1)}render()}
+ else if(t.id==='rst'&&f){try{const d=JSON.parse(await f.text());if(!d||typeof d.products!=='object'||!Array.isArray(d.invoices)||!Array.isArray(d.movements)||!d.settings)throw Error('This is not a valid backup file.');
+   for(const p of Object.values(d.products))priceRange(p.cost,p.step);if(!confirm('Replace ALL current data with this backup?'))return;d.audit=d.audit||[];db=d;if(save()){toast('Backup restored.');render()}}catch(x){toast(x.message==='This is not a valid backup file.'?x.message:'Could not restore: the file is not a valid backup.',1)}t.value=''}});
+render();
+</script>
+</body>
+</html>
